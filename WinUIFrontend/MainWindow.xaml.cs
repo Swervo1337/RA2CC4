@@ -21,7 +21,8 @@ namespace RA2CC4.WinUI;
 
 public sealed partial class MainWindow : Window
 {
-    private const string InstalledRelease = "26.11";
+    private const string InstalledRelease = "26.12";
+    private const string BuiltInCompatibleVersion = "4.8.298";
     private const string ReleaseCatalogUrl = "https://raw.githubusercontent.com/Swervo1337/RA2CC4/refs/heads/ra2cc4/Latest";
     private const string ReleaseDownloadsUrl = "https://github.com/Swervo1337/RA2CC4/releases/latest";
     private static readonly HttpClient ReleaseClient = new() { Timeout = TimeSpan.FromSeconds(6) };
@@ -31,6 +32,8 @@ public sealed partial class MainWindow : Window
     private Dictionary<string, object?> _lastArgs = new();
     private Dictionary<string, object?> _lastVerticalArgs = new();
     private bool _loading;
+    private bool _generationInProgress;
+    private ContentDialog? _generationDialog;
     private readonly DispatcherTimer _draftSaveTimer = new() { Interval = TimeSpan.FromMilliseconds(450) };
 
     public sealed class LookupPointEditorModel
@@ -399,7 +402,9 @@ public sealed partial class MainWindow : Window
     private void ApplyReleaseCatalog(Dictionary<string, string> catalog, string latestRelease, string promptedRelease)
     {
         CurrentUpdateText.Text = $"Update {InstalledRelease}";
-        CompatibleVersionText.Text = catalog.TryGetValue(InstalledRelease, out var compatible) ? compatible : "Unavailable offline";
+        CompatibleVersionText.Text = catalog.TryGetValue(InstalledRelease, out var compatible)
+            ? compatible
+            : BuiltInCompatibleVersion;
         if (string.IsNullOrWhiteSpace(latestRelease) || promptedRelease == latestRelease ||
             ParseReleaseVersion(latestRelease) <= ParseReleaseVersion(InstalledRelease)) return;
         _ = PromptForUpdateAsync(latestRelease);
@@ -1060,10 +1065,24 @@ public sealed partial class MainWindow : Window
 
     private async void GenerateClicked(object sender, RoutedEventArgs e) => await GenerateProfileAsync();
 
+    private void HideGenerationDetailsClicked(ContentDialog sender, ContentDialogButtonClickEventArgs args)
+    {
+        GenerationMiniPopup.Visibility = _generationInProgress ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async void ShowGenerationDetailsClicked(object sender, RoutedEventArgs e)
+    {
+        GenerationMiniPopup.Visibility = Visibility.Collapsed;
+        if (_generationDialog is not null)
+        {
+            try { await _generationDialog.ShowAsync(); }
+            catch (InvalidOperationException) { }
+        }
+    }
+
     private async Task GenerateProfileAsync()
     {
-        ContentDialog? progressDialog = null;
-        Task<ContentDialogResult>? progressDialogTask = null;
+        if (_generationInProgress) return;
         string? outputPath = null;
         if (SelectedTag(DestinationBox) == "file")
         {
@@ -1078,6 +1097,8 @@ public sealed partial class MainWindow : Window
             outputPath = file.Path;
         }
 
+        _generationInProgress = true;
+        _generationDialog = null;
         try
         {
             StatusText.Text = "Generating curve...";
@@ -1120,12 +1141,15 @@ public sealed partial class MainWindow : Window
                 ["open_customcurve"] = OpenCustomCurveCheck.IsChecked == true,
             };
             var pointLimit = (int)request["point_count"]!;
+            var precision = (int)request["precision"]!;
+            var targetError = Math.Max(Math.Pow(10, -precision), 1e-5);
             var progressRing = new ProgressRing { IsActive = true, Width = 28, Height = 28, VerticalAlignment = VerticalAlignment.Center };
-            var stageText = new TextBlock { Text = "Starting generation…", FontSize = 16, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+            var stageText = new TextBlock { Text = "Starting generation...", FontSize = 16, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
             var detailText = new TextBlock { Text = "Preparing formula and input range", TextWrapping = TextWrapping.Wrap };
             var pointText = new TextBlock { Text = $"0 controls selected · limit {pointLimit}", FontSize = 13 };
             var pointBar = new ProgressBar { Minimum = 0, Maximum = pointLimit, Value = 0, Height = 8 };
-            var errorText = new TextBlock { Text = "Fit error will appear during spline fitting", FontSize = 12, TextWrapping = TextWrapping.Wrap };
+            var accuracyText = new TextBlock { Text = "Checking curve match...", FontSize = 12 };
+            var accuracyBar = new ProgressBar { Minimum = 0, Maximum = 100, Value = 0, Height = 8 };
             var progressContent = new StackPanel { Spacing = 12, MinWidth = 400 };
             var heading = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
             heading.Children.Add(progressRing);
@@ -1134,70 +1158,109 @@ public sealed partial class MainWindow : Window
             progressContent.Children.Add(detailText);
             progressContent.Children.Add(pointText);
             progressContent.Children.Add(pointBar);
-            progressContent.Children.Add(errorText);
+            progressContent.Children.Add(accuracyText);
+            progressContent.Children.Add(accuracyBar);
             progressContent.Children.Add(new TextBlock
             {
-                Text = "The point setting is a ceiling. Controls are added only when they improve the spline fit.",
+                Text = "The point setting is a ceiling. Controls are added only when they improve the curve match.",
                 FontSize = 12,
                 TextWrapping = TextWrapping.Wrap,
             });
-            progressDialog = new ContentDialog
+            var progressDialog = new ContentDialog
             {
                 XamlRoot = Content.XamlRoot,
                 Title = "Generating CC4 profile",
                 Content = progressContent,
                 CloseButtonText = "Hide",
             };
+            progressDialog.CloseButtonClick += HideGenerationDetailsClicked;
+            _generationDialog = progressDialog;
+            GenerationMiniText.Text = "Generating curve...";
+            GenerationMiniBar.Value = 0;
+            GenerationMiniPopup.Visibility = Visibility.Collapsed;
+            _ = progressDialog.ShowAsync();
+            var accuracyPercent = 0d;
+            var worstCurveAccuracy = 100d;
+            var hasFitAccuracy = false;
             var reporter = new Progress<GenerationProgress>(update =>
             {
                 stageText.Text = update.Stage;
                 detailText.Text = update.Detail;
+                GenerationMiniText.Text = update.Stage;
                 if (update.Points is int points)
                 {
                     var limit = update.PointLimit ?? pointLimit;
-                    pointBar.Maximum = Math.Max(1, limit);
                     pointBar.Value = Math.Clamp(points, 0, pointBar.Maximum);
+                    GenerationMiniBar.Value = Math.Clamp(points * 100d / Math.Max(1, limit), 0, 100);
                     pointText.Text = update.Stage == "Complete"
                         ? $"{points} total generated controls"
                         : $"{points} controls in the current fit · per-curve limit {limit}";
                 }
                 if (update.Error is double error)
-                    errorText.Text = $"Worst sampled fit error: {error:G7}";
-                if (update.Stage == "Complete") progressRing.IsActive = false;
+                {
+                    accuracyPercent = error <= targetError || error == 0
+                        ? 100
+                        : Math.Clamp(100 * targetError / error, 0, 100);
+                    hasFitAccuracy = true;
+                    if (update.Stage == "Curve fitted")
+                    {
+                        worstCurveAccuracy = Math.Min(worstCurveAccuracy, accuracyPercent);
+                        accuracyPercent = worstCurveAccuracy;
+                    }
+                    accuracyBar.Value = accuracyPercent;
+                    accuracyText.Text = $"Curve match: {accuracyPercent.ToString("0.00", CultureInfo.InvariantCulture)}%";
+                    if (accuracyPercent >= 99)
+                        accuracyBar.Foreground = new SolidColorBrush(Microsoft.UI.Colors.Green);
+                    else
+                        accuracyBar.ClearValue(Control.ForegroundProperty);
+                }
             });
-            progressDialogTask = progressDialog.ShowAsync().AsTask();
             using var response = await CurveBackend.SendAsync(request, reporter);
-            if (!progressDialogTask.IsCompleted) progressDialog.Hide();
-            await progressDialogTask;
             var root = response.RootElement;
             var count = root.TryGetProperty("actual_point_count", out var actualCount)
                 ? actualCount.GetInt32()
                 : root.GetProperty("point_count").GetInt32();
             var maxInput = root.GetProperty("max_input").GetDouble();
             var path = root.TryGetProperty("path", out var pathElement) ? pathElement.GetString() : null;
+            if (!hasFitAccuracy)
+            {
+                accuracyPercent = 100;
+                accuracyBar.Value = 100;
+                accuracyBar.Foreground = new SolidColorBrush(Microsoft.UI.Colors.Green);
+                accuracyText.Text = "Curve match: 100.00%";
+            }
             StatusText.Text = SelectedTag(DestinationBox) == "app"
                 ? $"Loaded {count} points into CustomCurve | max input {maxInput:G6} | {path}"
                 : $"Saved {count} points | max input {maxInput:G6} | {path}";
-            var dialog = new ContentDialog
-            {
-                XamlRoot = Content.XamlRoot,
-                Title = SelectedTag(DestinationBox) == "app" ? "Loaded into CustomCurve" : "Profile saved",
-                Content = SelectedTag(DestinationBox) == "app"
-                    ? $"Loaded the generated profile into CustomCurve.\n\n{path}"
-                    : $"Generated and saved {count} points.\n\n{path}",
-                CloseButtonText = "Done",
-            };
-            await dialog.ShowAsync();
+            progressRing.IsActive = false;
+            progressDialog.Title = "Generation complete";
+            progressDialog.CloseButtonText = "Done";
+            stageText.Text = "Generation complete";
+            detailText.Text = $"{count} points generated\nCurve match: {accuracyPercent.ToString("0.00", CultureInfo.InvariantCulture)}%\nMax input: {maxInput:G6}";
+            pointText.Text = $"Output points: {count}";
+            pointBar.Value = Math.Min(count, pointBar.Maximum);
+            GenerationMiniText.Text = $"Complete · {count} points · {accuracyPercent.ToString("0.00", CultureInfo.InvariantCulture)}% match";
+            GenerationMiniBar.Value = 100;
         }
         catch (Exception ex)
         {
-            if (progressDialog is not null && progressDialogTask is { IsCompleted: false })
+            if (_generationDialog?.Content is StackPanel content && content.Children.Count >= 2)
             {
-                progressDialog.Hide();
-                try { await progressDialogTask; } catch { }
+                if (content.Children[0] is StackPanel heading && heading.Children.FirstOrDefault() is ProgressRing ring)
+                    ring.IsActive = false;
+                _generationDialog.Title = "Generation failed";
+                _generationDialog.CloseButtonText = "Done";
+                if (content.Children[1] is TextBlock details) details.Text = ex.Message;
             }
+            GenerationMiniText.Text = "Generation failed · Open for details";
+            GenerationMiniPopup.Visibility = Visibility.Visible;
             StatusText.Text = "Generation failed";
-            ShowError("Could not generate profile", ex.Message);
+            if (_generationDialog is null)
+                ShowError("Could not generate profile", ex.Message);
+        }
+        finally
+        {
+            _generationInProgress = false;
         }
     }
 

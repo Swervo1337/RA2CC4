@@ -192,7 +192,13 @@ public static class FormulaPointGenerator
         for (var i = 0; i < spans.Count; i++)
             fits[i] = FitSpan(formula, spans[i], maxPoints, tolerance, progress,
                 $"{curveName}: span {i + 1}/{spans.Count}", maxPoints);
-        if (MergedCount(fits) <= maxPoints) return Merge(fits);
+        if (MergedCount(fits) <= maxPoints)
+        {
+            var points = Merge(fits);
+            progress?.Report(new GenerationProgress("Curve fitted", $"{curveName}: fit complete", points.Count, maxPoints,
+                fits.Length == 0 ? 0 : fits.Max(fit => fit.Error)));
+            return points;
+        }
 
         var spare = Math.Max(0, maxPoints - (spans.Count + 1));
         var wanted = fits.Select(fit => Math.Max(0, fit.Points.Length - 2)).ToArray();
@@ -212,7 +218,10 @@ public static class FormulaPointGenerator
             fits[index] = FitSpan(formula, spans[index], fits[index].Points.Length - 1, tolerance, progress,
                 $"{curveName}: enforcing the {maxPoints}-point limit", maxPoints);
         }
-        return Merge(fits);
+        var merged = Merge(fits);
+        progress?.Report(new GenerationProgress("Curve fitted", $"{curveName}: fit complete", merged.Count, maxPoints,
+            fits.Length == 0 ? 0 : fits.Max(fit => fit.Error)));
+        return merged;
     }
 
     private static int MergedCount(Fit[] fits)
@@ -242,7 +251,7 @@ public static class FormulaPointGenerator
         var controlWeights = new[] { 0.5, 0.5 };
         var best = Solve(formula, span, x, controlWeights, tolerance);
         progress?.Report(new GenerationProgress("Fitting CC4 spline",
-            $"{context} · {x.Length} controls · worst sampled error {best.Error:G4}", x.Length, pointLimit, best.Error));
+            $"{context} · {x.Length} controls", x.Length, pointLimit, best.Error));
 
         while (best.Error > tolerance && x.Length < maxPoints)
         {
@@ -276,6 +285,7 @@ public static class FormulaPointGenerator
                     improved = trial;
                     improvedX = trialX;
                     improvedWeights = trialWeights;
+                    if (trial.Error <= tolerance) break;
                 }
             }
 
@@ -286,26 +296,7 @@ public static class FormulaPointGenerator
             if (x.Length == 3 && span.X0 == 0)
                 (best, controlWeights) = OptimizeInitialControlWeight(formula, span, x, controlWeights, tolerance);
             progress?.Report(new GenerationProgress("Fitting CC4 spline",
-                $"{context} · {x.Length} controls · worst sampled error {best.Error:G4}", x.Length, pointLimit, best.Error));
-        }
-
-        var allowedError = Math.Max(best.Error, tolerance);
-        var simplified = true;
-        while (simplified && x.Length > 2)
-        {
-            simplified = false;
-            for (var remove = 1; remove < x.Length - 1; remove++)
-            {
-                var trialX = x.Where((_, index) => index != remove).ToArray();
-                var trialWeights = controlWeights.Where((_, index) => index != remove).ToArray();
-                var trial = Solve(formula, span, trialX, trialWeights, tolerance);
-                if (trial.Error > allowedError) continue;
-                x = trialX;
-                controlWeights = trialWeights;
-                best = trial;
-                simplified = true;
-                break;
-            }
+                $"{context} · {x.Length} controls", x.Length, pointLimit, best.Error));
         }
 
         return best;

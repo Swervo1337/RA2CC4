@@ -6,6 +6,7 @@
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     mc:Ignorable="d"
     Title="RA2CC4">
+    <Grid>
     <NavigationView x:Name="AppNavigation" Background="{ThemeResource SolidBackgroundFillColorBaseBrush}"
                     PaneDisplayMode="Left" PaneTitle="RA2CC4" IsPaneToggleButtonVisible="False"
                     IsBackButtonVisible="Collapsed" IsSettingsVisible="False" OpenPaneLength="220"
@@ -343,10 +344,10 @@
                     <TextBlock Grid.Column="1" Text="RA2CC4 V2" FontSize="16" FontWeight="SemiBold" />
                     <Border Grid.Row="1" Grid.ColumnSpan="2" Height="1" Background="{ThemeResource CardStrokeColorDefaultBrush}" Margin="0,4" />
                     <TextBlock Grid.Row="2" Text="Current update" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    <TextBlock x:Name="CurrentUpdateText" Grid.Row="2" Grid.Column="1" Text="Update 26.11" FontSize="16" FontWeight="SemiBold" />
+                    <TextBlock x:Name="CurrentUpdateText" Grid.Row="2" Grid.Column="1" Text="Update 26.12" FontSize="16" FontWeight="SemiBold" />
                     <Border Grid.Row="3" Grid.ColumnSpan="2" Height="1" Background="{ThemeResource CardStrokeColorDefaultBrush}" Margin="0,4" />
                     <TextBlock Grid.Row="4" Text="Compatible up to CC4" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                    <TextBlock x:Name="CompatibleVersionText" Grid.Row="4" Grid.Column="1" Text="4.7.292" FontSize="16" FontWeight="SemiBold" />
+                    <TextBlock x:Name="CompatibleVersionText" Grid.Row="4" Grid.Column="1" Text="4.8.298" FontSize="16" FontWeight="SemiBold" />
                   </Grid>
                 </StackPanel>
               </Border>
@@ -356,4 +357,18 @@
        </Grid>
       </NavigationView.Content>
     </NavigationView>
+    <Border x:Name="GenerationMiniPopup" HorizontalAlignment="Left" VerticalAlignment="Bottom"
+            Margin="12,0,0,18" Width="194" Padding="9,7" CornerRadius="7" BorderThickness="1"
+            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" Visibility="Collapsed">
+      <Grid ColumnSpacing="8">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+        <StackPanel Spacing="4" VerticalAlignment="Center">
+          <TextBlock x:Name="GenerationMiniText" Text="Generating..." FontSize="11" TextTrimming="CharacterEllipsis" />
+          <ProgressBar x:Name="GenerationMiniBar" Minimum="0" Maximum="100" Value="0" Height="4" />
+        </StackPanel>
+        <Button Grid.Column="1" Content="Open" Click="ShowGenerationDetailsClicked" Padding="7,4" MinWidth="0" VerticalAlignment="Center" />
+      </Grid>
+    </Border>
+    </Grid>
 </Window>
