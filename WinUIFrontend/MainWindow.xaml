@@ -61,12 +61,13 @@
               <StackPanel Spacing="5">
                 <TextBlock Text="FORMULA EXPLORER" FontSize="12" FontWeight="SemiBold" CharacterSpacing="140" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
                 <TextBlock Text="Graph your own curves" FontSize="30" FontWeight="SemiBold" />
-                <TextBlock Text="Enter a curve in Desmos. Each curve uses the finite range starting at x = 0, up to x = 100." Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                <TextBlock Text="Enter a curve in Desmos. Leave Max X blank for Auto Range. Each curve starts at X = 0. Auto checks up to X = 4096 for a domain endpoint, plateau, or linear tail. Enter a positive Max X to override the range for both curves." Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
               </StackPanel>
               <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="10" Padding="18">
                 <StackPanel Spacing="10">
                   <CheckBox x:Name="SplitTargets" Content="Use separate X and Y curves" Click="SplitTargetsClicked" />
                   <StackPanel Orientation="Horizontal" Spacing="12">
+                    <TextBox x:Name="FormulaMaxX" Header="Max X (optional)" PlaceholderText="Auto Range" Width="150" />
                     <TextBox x:Name="TargetX" Header="Curve (optional)" PlaceholderText="Auto" Width="180" />
                     <TextBox x:Name="TargetY" Header="Y curve" PlaceholderText="Auto" Width="180" Visibility="Collapsed" />
                   </StackPanel>

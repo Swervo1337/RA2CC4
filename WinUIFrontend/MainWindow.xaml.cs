@@ -39,7 +39,7 @@ public sealed partial class MainWindow : Window
     private ContentDialog? _generationDialog;
     private readonly DispatcherTimer _draftSaveTimer = new() { Interval = TimeSpan.FromMilliseconds(450) };
     private readonly TaskCompletionSource<bool> _desmosReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private TaskCompletionSource<List<(double X, double Y)>>? _formulaEvaluation;
+    private TaskCompletionSource<double[]>? _formulaEvaluation;
     private int _formulaRequestId;
 
     public sealed class LookupPointEditorModel
@@ -189,8 +189,11 @@ public sealed partial class MainWindow : Window
     const temporaryId = 'sample' + Date.now() + id;
     const functionName = selected.fn ? selected.fn[1].replace(/_(.+)/, '_{$1}') : 'q_{' + temporaryId + '}';
     const definitionId = selected.fn ? selected.id : temporaryId;
-    const xs = Array.from({ length: 3001 }, (_, i) =>
-      i <= 1000 ? (i / 1000) ** 4 : (1 + 9 * (i - 1000) / 2000) ** 2);
+    const xs = request.xs;
+    const decimal = x => {
+      const [mantissa, exponent] = String(x).split('e');
+      return exponent === undefined ? mantissa : mantissa + '\\cdot10^{' + Number(exponent) + '}';
+    };
     const batchSize = 128;
     const ys = new Array(xs.length);
     const helpers = [];
@@ -213,7 +216,7 @@ public sealed partial class MainWindow : Window
       });
       for (let start = 0; start < xs.length && !complete; start += batchSize) {
         const batch = xs.slice(start, start + batchSize);
-        const inputs = batch.map(x => x.toFixed(12).replace(/\.?0+$/, '')).join(',');
+        const inputs = batch.map(decimal).join(',');
         const helper = calculator.HelperExpression({
           latex: functionName + '\\left(\\left[' + inputs + '\\right]\\right)'
         });
@@ -233,13 +236,7 @@ public sealed partial class MainWindow : Window
             ys[start + i] = value == null ? NaN : typeof value === 'number' ? value : Number(value.value);
           });
           if (--remaining !== 0) return;
-          let count = 0;
-          while (count < ys.length && Number.isFinite(ys[count])) count++;
-          if (count < 32) {
-            finish({ error: 'The formula needs at least 32 finite samples starting at x = 0.' });
-            return;
-          }
-          finish({ xs: xs.slice(0, count), ys: ys.slice(0, count) });
+          finish({ ys: ys.map(y => Number.isFinite(y) ? y : null) });
         };
         helper.observe('listValue', readValues);
         readValues();
@@ -274,10 +271,9 @@ public sealed partial class MainWindow : Window
                 return;
             }
             _selectedFormulaRow = root.GetProperty("row").GetString();
-            var xs = root.GetProperty("xs").EnumerateArray().Select(v => v.GetDouble()).ToArray();
-            var ys = root.GetProperty("ys").EnumerateArray().Select(v => v.GetDouble()).ToArray();
-            if (xs.Length != ys.Length || xs.Length < 32 || xs[0] != 0 || xs.Zip(xs.Skip(1)).Any(p => !double.IsFinite(p.First) || !double.IsFinite(p.Second) || p.Second <= p.First) || ys.Any(y => !double.IsFinite(y))) throw new InvalidOperationException("Desmos returned an invalid sample range.");
-            _formulaEvaluation.TrySetResult(xs.Zip(ys, (x, y) => (x, y)).ToList());
+            var ys = root.GetProperty("ys").EnumerateArray()
+                .Select(v => v.ValueKind == JsonValueKind.Null ? double.NaN : v.GetDouble()).ToArray();
+            _formulaEvaluation.TrySetResult(ys);
         }
         catch (Exception ex) { _formulaEvaluation?.TrySetException(ex); }
     }
@@ -1252,14 +1248,18 @@ public sealed partial class MainWindow : Window
 
     private string? _selectedFormulaRow;
 
-    private async Task<double[][]> EvaluateTargetAsync(string name, string? exclude = null)
+    private Task<(double[][] Samples, bool FlatTail)> EvaluateTargetAsync(string name, double? maximum, string? exclude = null)
     {
         FormulaStatusText.Text = "Evaluating curve with Desmos...";
-        _formulaEvaluation = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        FormulaCalculator.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(
-            new { type = "evaluate", id = ++_formulaRequestId, name, exclude }));
-        var samples = await _formulaEvaluation.Task.WaitAsync(TimeSpan.FromSeconds(20));
-        return samples.Select(p => new[] { p.X, p.Y }).ToArray();
+        return FormulaRange.SampleAsync(async xs =>
+        {
+            _formulaEvaluation = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            FormulaCalculator.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(
+                new { type = "evaluate", id = ++_formulaRequestId, name, exclude, xs }));
+            var ys = await _formulaEvaluation.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            if (ys.Length != xs.Length) throw new InvalidOperationException("Desmos returned an incomplete sample range.");
+            return ys;
+        }, maximum);
     }
 
     private async void GenerateFormulaClicked(object sender, RoutedEventArgs e)
@@ -1271,13 +1271,21 @@ public sealed partial class MainWindow : Window
             var x = TargetX.Text;
             var y = SplitTargets.IsChecked == true ? TargetY.Text : null;
             await _desmosReady.Task.WaitAsync(TimeSpan.FromSeconds(20));
-            var horizontal = await EvaluateTargetAsync(x);
-            var vertical = y is null ? null : await EvaluateTargetAsync(y, _selectedFormulaRow);
+            double? maximum = null;
+            if (!string.IsNullOrWhiteSpace(FormulaMaxX.Text))
+            {
+                if (!double.TryParse(FormulaMaxX.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var input)
+                    || !double.IsFinite(input) || input <= 0)
+                    throw new InvalidOperationException("Enter a positive Max X or leave it blank for Auto Range.");
+                maximum = input;
+            }
+            var horizontal = await EvaluateTargetAsync(x, maximum);
+            (double[][] Samples, bool FlatTail)? vertical = y is null ? null : await EvaluateTargetAsync(y, maximum, _selectedFormulaRow);
             var formulaRequest = new Dictionary<string, object?>
             {
                 ["mode"] = "lut", ["curve_type"] = "legacy", ["cap_mode"] = "out",
-                ["target_samples"] = horizontal, ["separate_vertical_curve"] = vertical != null,
-                ["vertical"] = new { target_samples = vertical }
+                ["target_samples"] = horizontal.Samples, ["flat_tail"] = horizontal.FlatTail, ["separate_vertical_curve"] = vertical != null,
+                ["vertical"] = new { target_samples = vertical?.Samples, flat_tail = vertical?.FlatTail ?? false }
             };
             FormulaStatusText.Text = "Fitting profile...";
             await GenerateProfileAsync(formulaRequest);
@@ -1366,7 +1374,6 @@ public sealed partial class MainWindow : Window
             if (formulaRequest is not null)
                 foreach (var pair in formulaRequest) request[pair.Key] = pair.Value;
             var pointLimit = (int)request["point_count"]!;
-            var precision = (int)request["precision"]!;
             var progressRing = new ProgressRing { IsActive = true, Width = 28, Height = 28, VerticalAlignment = VerticalAlignment.Center };
             var stageText = new TextBlock { Text = "Starting generation...", FontSize = 16, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
             var detailText = new TextBlock { Text = "Preparing formula and input range", TextWrapping = TextWrapping.Wrap };

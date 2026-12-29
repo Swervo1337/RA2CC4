@@ -300,19 +300,13 @@ public static class CurveBackend
             }
             return targetSamples;
         }
-        static double SampleEnd(List<SplineSample> samples)
-        {
-            var last = samples.Count - 1;
-            while (last > 1 && samples[last - 1].Y == samples[last].Y) last--;
-            return samples[last].X;
-        }
         var targetSamples = ReadSamples(r);
         if (r.TryGetProperty("formula_horizontal", out var horizontalFormulaElement) && horizontalFormulaElement.ValueKind == JsonValueKind.String)
             horizontalFormula = ParametricFormulaCurve.Parse(horizontalFormulaElement.GetString() ?? "");
-        var max=targetSamples.Count > 0 ? SampleEnd(targetSamples) : horizontalFormula?.MaxInput ?? EstimateMaxInput(mode,type,cap,args,precision);
+        var max=targetSamples.Count > 0 ? targetSamples[^1].X : horizontalFormula?.MaxInput ?? EstimateMaxInput(mode,type,cap,args,precision);
         progress?.Report(new GenerationProgress("Preparing curve", $"Formula: {mode} · {type} · cap {cap}; input range 0–{max:G6}"));
         Func<double, double>? horizontalEvaluator = targetSamples.Count > 0 ? input => Cc4Spline.InterpolateY(targetSamples, input) : horizontalFormula is null ? null : input => horizontalFormula.Evaluate(input);
-        var curve=MakeCurve(mode,type,cap,args,max,count,precision,progress,"Horizontal curve",horizontalEvaluator,targetSamples);
+        var curve=MakeCurve(mode,type,cap,args,max,count,precision,progress,"Horizontal curve",horizontalEvaluator,targetSamples,Bool(r,"flat_tail",false));
         var lr = Num(r,"left_right_ratio",1); var ud = Num(r,"up_down_ratio",1);
         var lpNorm = Num(r,"lp_norm",2);
         var outputDpi = Num(r, "output_dpi", 1000);
@@ -342,12 +336,12 @@ public static class CurveBackend
                 verticalFormula = ParametricFormulaCurve.Parse(Prop(vertical,"formula").GetString() ?? "");
             var shared = !Bool(r,"separate_vertical_curve",false);
             var samples = shared || vertical.ValueKind != JsonValueKind.Object ? null : ReadSamples(vertical);
-            var vmax = shared ? max : samples is { Count: > 0 } ? SampleEnd(samples)
+            var vmax = shared ? max : samples is { Count: > 0 } ? samples[^1].X
                 : verticalFormula?.MaxInput ?? EstimateMaxInput(vm,vt,vc,va,precision);
             Func<double, double>? verticalEvaluator = shared ? horizontalEvaluator
                 : samples is { Count: > 0 } ? input => Cc4Spline.InterpolateY(samples, input)
                 : verticalFormula is null ? null : input => verticalFormula.Evaluate(input);
-            var yc=MakeCurve(vm,vt,vc,va,vmax,count,precision,progress,"Vertical curve",verticalEvaluator,shared ? targetSamples : samples);Transform(yc,dy,ry,sens*ratio);profile["YCurve"]=yc;
+            var yc=MakeCurve(vm,vt,vc,va,vmax,count,precision,progress,"Vertical curve",verticalEvaluator,shared ? targetSamples : samples,Bool(shared ? r : vertical,"flat_tail",false));Transform(yc,dy,ry,sens*ratio);profile["YCurve"]=yc;
         }
         progress?.Report(new GenerationProgress("Building profile", "Applying curve weights and profile settings"));
         string? outputPath = null;
@@ -458,7 +452,7 @@ public static class CurveBackend
     }
     internal static Dictionary<string,object?> MakeCurve(string mode,string type,string cap,Dictionary<string,object?> a,
         double max,int count,int precision,IProgress<GenerationProgress>? progress = null,string curveName = "Curve",
-        Func<double,double>? evaluatorOverride = null, List<SplineSample>? samples = null)
+        Func<double,double>? evaluatorOverride = null, List<SplineSample>? samples = null, bool flatTail = false)
     {
         var value = evaluatorOverride ?? BuildEvaluator(mode, type, cap, a);
         if (mode == "noaccel" && evaluatorOverride is null)
@@ -487,7 +481,7 @@ public static class CurveBackend
         if (samples is { Count: > 1 })
         {
             left = Secant(samples[0], samples[1]);
-            right = Secant(samples[^2], samples[^1]);
+            right = flatTail ? 0 : Secant(samples[^2], samples[^1]);
         }
         else if (evaluatorOverride is null && TryGetAsymptoticLimit(mode, type, cap, a, value, out var limit)
             && Math.Abs(SafeCurveValue(value, max) - limit) <= Math.Max(Math.Pow(10, -precision), 1e-5) * Math.Max(1, Math.Abs(limit)))
