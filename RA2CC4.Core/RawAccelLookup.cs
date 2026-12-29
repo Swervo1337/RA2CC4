@@ -6,7 +6,8 @@ public static class RawAccelLookup
     {
         if (xValues.Count != yValues.Count || xValues.Count < 2)
             throw new ArgumentException("Lookup tables need matching X and Y arrays with at least two points.");
-        if (x <= 0) return velocity ? yValues[0] / xValues[0] : yValues[0];
+        if (x <= 0 && xValues[0] <= 0)
+            return velocity ? (xValues[1] - xValues[0] > 0 ? (yValues[1] - yValues[0]) / (xValues[1] - xValues[0]) : 0) : yValues[0];
         if (x < xValues[0]) return velocity ? yValues[0] / Math.Max(xValues[0], 1e-12) : yValues[0];
 
         var low = 0;

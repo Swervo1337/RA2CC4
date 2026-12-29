@@ -6,4 +6,7 @@
     <RootNamespace>RA2CC4.Core</RootNamespace>
     <AssemblyName>RA2CC4.Core</AssemblyName>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="RA2CC4.Core.Tests" />
+  </ItemGroup>
 </Project>

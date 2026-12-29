@@ -9,7 +9,7 @@ public static class CurveBackend
 {
     private static readonly int[] PointOptions = [32,64,96,128,160,192,256,320,384,512,640,768,1024,2048,4096];
     private static readonly string[] Modes = ["noaccel","classic/linear","jump","natural","synchronous","motivity (1.6.1)","power","lut"];
-    private static readonly string ConfigDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CurveGen");
+    public static readonly string ConfigDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CurveGen");
     private static readonly string ConfigPath = Path.Combine(ConfigDirectory, "config.json");
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
@@ -169,6 +169,7 @@ public static class CurveBackend
         config["up_down_ratio"] = Num(r, "up_down_ratio", 1);
         config["rotation"] = Num(r, "rotation", 0);
         config["angle_snap"] = Num(r, "angle_snap", 0);
+        config["dimension_target"] = Str(r, "dimension_target", "Auto");
         config["lp_norm"] = Num(r, "lp_norm", 2);
         config["output_dpi_enabled"] = Bool(r, "output_dpi_enabled", false);
         config["output_dpi"] = Num(r, "output_dpi", 1000);
@@ -284,9 +285,34 @@ public static class CurveBackend
         var openCustomCurve = destination == "app" && Bool(r, "open_customcurve", false);
         var outputDpiEnabled = Bool(r, "output_dpi_enabled", false);
         if (destination == "app" || outputDpiEnabled) EnsureCustomCurveClosed();
-        var max=EstimateMaxInput(mode,type,cap,args,precision);
+        ParametricFormulaCurve? horizontalFormula = null;
+        static List<SplineSample> ReadSamples(JsonElement source)
+        {
+            var targetSamples = new List<SplineSample>();
+            if (source.TryGetProperty("target_samples", out var targetElement) && targetElement.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var pair in targetElement.EnumerateArray())
+                {
+                    if (pair.ValueKind != JsonValueKind.Array || pair.GetArrayLength() != 2) throw new InvalidOperationException("Invalid formula target samples.");
+                    targetSamples.Add(new SplineSample(pair[0].GetDouble(), pair[1].GetDouble()));
+                }
+                if (targetSamples.Count < 2 || targetSamples[0].X != 0 || targetSamples.Any(p => !double.IsFinite(p.X) || !double.IsFinite(p.Y)) || targetSamples.Zip(targetSamples.Skip(1)).Any(p => p.Second.X <= p.First.X)) throw new InvalidOperationException("Formula samples must be finite and strictly increasing from x = 0.");
+            }
+            return targetSamples;
+        }
+        static double SampleEnd(List<SplineSample> samples)
+        {
+            var last = samples.Count - 1;
+            while (last > 1 && samples[last - 1].Y == samples[last].Y) last--;
+            return samples[last].X;
+        }
+        var targetSamples = ReadSamples(r);
+        if (r.TryGetProperty("formula_horizontal", out var horizontalFormulaElement) && horizontalFormulaElement.ValueKind == JsonValueKind.String)
+            horizontalFormula = ParametricFormulaCurve.Parse(horizontalFormulaElement.GetString() ?? "");
+        var max=targetSamples.Count > 0 ? SampleEnd(targetSamples) : horizontalFormula?.MaxInput ?? EstimateMaxInput(mode,type,cap,args,precision);
         progress?.Report(new GenerationProgress("Preparing curve", $"Formula: {mode} · {type} · cap {cap}; input range 0–{max:G6}"));
-        var curve=MakeCurve(mode,type,cap,args,max,count,precision,progress,"Horizontal curve");
+        Func<double, double>? horizontalEvaluator = targetSamples.Count > 0 ? input => Cc4Spline.InterpolateY(targetSamples, input) : horizontalFormula is null ? null : input => horizontalFormula.Evaluate(input);
+        var curve=MakeCurve(mode,type,cap,args,max,count,precision,progress,"Horizontal curve",horizontalEvaluator,targetSamples);
         var lr = Num(r,"left_right_ratio",1); var ud = Num(r,"up_down_ratio",1);
         var lpNorm = Num(r,"lp_norm",2);
         var outputDpi = Num(r, "output_dpi", 1000);
@@ -294,7 +320,8 @@ public static class CurveBackend
         if (outputDpiEnabled && (!double.IsFinite(outputDpi) || outputDpi < 1 || outputDpi > int.MaxValue || outputDpi != Math.Truncate(outputDpi)))
             throw new InvalidOperationException("Output DPI must be a positive whole number supported by CustomCurve.");
         var profile=NewProfile(name, curve, lr, ud, lpNorm,
-            Num(r,"rotation",0), Num(r,"angle_snap",0), Num(r,"input_smoothing_ms",0), Num(r,"output_smoothing_ms",0));
+            Num(r,"rotation",0), Num(r,"angle_snap",0), Num(r,"input_smoothing_ms",0), Num(r,"output_smoothing_ms",0),
+            Str(r, "dimension_target", "Auto"));
         profile["UseMouseDpi"] = outputDpiEnabled;
         if (outputDpiEnabled) profile["MouseDpi"] = (int)outputDpi;
         var dx=Num(r,"domain_x",1);var dy=Num(r,"domain_y",1);var rx=Num(r,"range_x",1);var ry=Num(r,"range_y",1);var sens=Num(r,"sensitivity_multiplier",1);var ratio=Num(r,"yx_ratio",1);
@@ -310,8 +337,17 @@ public static class CurveBackend
             var vt=Bool(r,"separate_vertical_curve",false)?Str(vertical,"curve_type",type):type;
             var vc=Bool(r,"separate_vertical_curve",false)?MapCapMode(Str(vertical,"cap_mode",cap)):cap;
             var va=Bool(r,"separate_vertical_curve",false)?ReadArgs(vm,vc,Prop(vertical,"args")):args;
-            var vmax=EstimateMaxInput(vm,vt,vc,va,precision);
-            var yc=MakeCurve(vm,vt,vc,va,vmax,count,precision,progress,"Vertical curve");Transform(yc,dy,ry,sens*ratio);profile["YCurve"]=yc;
+            ParametricFormulaCurve? verticalFormula = null;
+            if (Bool(r,"separate_vertical_curve",false) && Prop(vertical,"formula").ValueKind == JsonValueKind.String)
+                verticalFormula = ParametricFormulaCurve.Parse(Prop(vertical,"formula").GetString() ?? "");
+            var shared = !Bool(r,"separate_vertical_curve",false);
+            var samples = shared || vertical.ValueKind != JsonValueKind.Object ? null : ReadSamples(vertical);
+            var vmax = shared ? max : samples is { Count: > 0 } ? SampleEnd(samples)
+                : verticalFormula?.MaxInput ?? EstimateMaxInput(vm,vt,vc,va,precision);
+            Func<double, double>? verticalEvaluator = shared ? horizontalEvaluator
+                : samples is { Count: > 0 } ? input => Cc4Spline.InterpolateY(samples, input)
+                : verticalFormula is null ? null : input => verticalFormula.Evaluate(input);
+            var yc=MakeCurve(vm,vt,vc,va,vmax,count,precision,progress,"Vertical curve",verticalEvaluator,shared ? targetSamples : samples);Transform(yc,dy,ry,sens*ratio);profile["YCurve"]=yc;
         }
         progress?.Report(new GenerationProgress("Building profile", "Applying curve weights and profile settings"));
         string? outputPath = null;
@@ -341,6 +377,7 @@ public static class CurveBackend
         config["sensitivity_multiplier"]=sens; config["yx_ratio"]=ratio; config["left_right_ratio"]=Num(r,"left_right_ratio",1);
         config["up_down_ratio"]=ud; config["rotation"]=Num(r,"rotation",0); config["angle_snap"]=Num(r,"angle_snap",0);
         config["lp_norm"] = lpNorm;
+        config["dimension_target"] = Str(r, "dimension_target", "Auto");
         config["output_dpi_enabled"] = outputDpiEnabled;
         config["output_dpi"] = outputDpi;
         config.Remove("lp_norm_infinite");
@@ -377,11 +414,20 @@ public static class CurveBackend
             throw new InvalidOperationException("Enter at least two lookup points as x,y; x,y.");
         return args;
     }
+    public static string ResolveDimensionTarget(string selection, double lr, double ud, double lpNorm) =>
+        selection switch
+        {
+            "Velocity" or "Sensitivity" => selection,
+            _ when lr == 1 && ud == 1 && lpNorm != 2 => "Velocity",
+            _ => "Sensitivity"
+        };
+
     private static Dictionary<string, object?> NewProfile(string name, Dictionary<string, object?> xCurve,
         double lr = 1, double ud = 1, double lpNorm = 2, double rotation = 0, double angleSnap = 0,
-        double inputSmoothing = 0, double outputSmoothing = 0) => new()
+        double inputSmoothing = 0, double outputSmoothing = 0, string dimensionTarget = "Auto") => new()
     {
-        ["Id"] = Guid.NewGuid().ToString(), ["Name"] = name, ["Description"] = null,
+        ["Id"] = Guid.NewGuid().ToString(), ["Name"] = name,
+        ["Description"] = "Generated via RA2CC4 (github.com/Swervo1337/RA2CC4)",
         ["EditingVerticalCurve"] = false, ["XCurve"] = xCurve,
         ["RotationMode"] = "Both", ["RotationHorizontal"] = rotation, ["RotationVertical"] = 0,
         ["AngleSnappingMode"] = "Legacy", ["AngleSnappingHorizontal"] = angleSnap, ["AngleSnappingVertical"] = angleSnap,
@@ -390,7 +436,7 @@ public static class CurveBackend
         ["HandAccelDetectionSmoothing"] = "Normal", ["HandAccelScale"] = 0, ["HandAccelLimit"] = 2,
         ["BiasMode"] = 0, ["BiasCurve"] = new { Points = new[] { "0|0|0.5", "90|1|0.5" } },
         ["Dimension"] = new { Points = CreateDimensionPoints(lr, ud, lpNorm), Mode = "Norm", Shape = 0, Weights = new int[8] },
-        ["DimensionTarget"] = "Sensitivity", ["OutputSmoothingTimeMs"] = outputSmoothing,
+        ["DimensionTarget"] = ResolveDimensionTarget(dimensionTarget, lr, ud, lpNorm), ["OutputSmoothingTimeMs"] = outputSmoothing,
         ["InvertHorizontal"] = false, ["InvertVertical"] = false, ["UseFixedTiming"] = false,
         ["MousePollingRate"] = "Auto", ["UseMouseDpi"] = false, ["MouseDpi"] = 800,
         ["NormalizeOutput"] = false, ["IsNew"] = false,
@@ -410,47 +456,59 @@ public static class CurveBackend
         }
         return result;
     }
-    private static Dictionary<string,object?> MakeCurve(string mode,string type,string cap,Dictionary<string,object?> a,
-        double max,int count,int precision,IProgress<GenerationProgress>? progress = null,string curveName = "Curve")
+    internal static Dictionary<string,object?> MakeCurve(string mode,string type,string cap,Dictionary<string,object?> a,
+        double max,int count,int precision,IProgress<GenerationProgress>? progress = null,string curveName = "Curve",
+        Func<double,double>? evaluatorOverride = null, List<SplineSample>? samples = null)
     {
-        var value = BuildEvaluator(mode, type, cap, a);
-        if (mode == "noaccel")
+        var value = evaluatorOverride ?? BuildEvaluator(mode, type, cap, a);
+        if (mode == "noaccel" && evaluatorOverride is null)
             return new() { ["LeftSlopeMode"] = "Flat", ["CustomLeftSlope"] = 0d, ["RightSlopeMode"] = "Flat", ["CustomRightSlope"] = 0d,
                 ["Points"] = new List<string> { "0|1|0.5", $"{max.ToString("G15", CultureInfo.InvariantCulture)}|1|0.5" } };
         max = Math.Max(0, max);
         precision = Math.Max(1, precision);
         count = Math.Max(2, count);
+        IEnumerable<double> edges = evaluatorOverride is null ? SplineEdges(mode, type, cap, a, max, precision) : Array.Empty<double>();
         var generated = FormulaPointGenerator.GeneratePoints(value, max, Math.Clamp(count, 2, 4096),
-            Math.Max(Math.Pow(10, -precision), 1e-5), SplineEdges(mode, type, cap, a, max, precision), progress, curveName);
+            Math.Max(Math.Pow(10, -precision), 1e-5), edges, progress, curveName, detectLinearRuns: samples is not { Count: > 0 });
         var points = generated.Select(point => FormatGeneratedPoint(point.X, point.Y, precision, point.Edge, point.Weight)).ToList();
-        var leftSlopeMode = mode is "power" or "lut" ? "Flat" : "Linear";
-        if (points.Count > 2)
+        var controls = points.Select(Cc4Spline.ParsePoint).ToArray();
+        var h = max * 1e-5;
+        double Tangent(double x, double step)
         {
-            var first = Cc4Spline.ParsePoint(points[0]);
-            var second = Cc4Spline.ParsePoint(points[1]);
-            if (Math.Abs(first.X) <= 1e-12 && Math.Abs(first.Y - second.Y) <= Math.Max(Math.Pow(10, -(precision + 1)), 1e-12))
-            {
-                leftSlopeMode = "Flat";
-                if (!second.Edge)
-                {
-                    points.RemoveAt(0);
-                    points[0] = FormatGeneratedPoint(second.X, second.Y, precision, false, second.Weight);
-                }
-            }
+            if (step == 0) return 0;
+            var y = SafeCurveValue(value, x);
+            var near = SafeCurveValue(value, x + step) - y;
+            var far = SafeCurveValue(value, x + 2 * step) - y;
+            return (4 * near - far) / (2 * step);
         }
-        var slopeDelta = Math.Max(1e-6, max * 1e-6);
-        var slope = (SafeCurveValue(value, max + slopeDelta) - SafeCurveValue(value, max)) / slopeDelta;
-        var hasLimit = TryGetAsymptoticLimit(mode, type, cap, a, value, out var asymptoticLimit);
-        var limitTolerance = Math.Max(Math.Pow(10, -precision), 1e-5) * Math.Max(1, Math.Abs(asymptoticLimit));
-        var flatRight = hasLimit
-            ? Math.Abs(SafeCurveValue(value, max) - asymptoticLimit) <= limitTolerance
-            : Math.Abs(slope) < 1e-9 || ((mode is "classic/linear" or "power") && HasCap(cap, a));
+
+        var left = Tangent(0, h);
+        var right = Tangent(max, evaluatorOverride is null ? h : -h);
+        if (samples is { Count: > 1 })
+        {
+            left = Secant(samples[0], samples[1]);
+            right = Secant(samples[^2], samples[^1]);
+        }
+        else if (evaluatorOverride is null && TryGetAsymptoticLimit(mode, type, cap, a, value, out var limit)
+            && Math.Abs(SafeCurveValue(value, max) - limit) <= Math.Max(Math.Pow(10, -precision), 1e-5) * Math.Max(1, Math.Abs(limit)))
+            right = 0;
+
+        static double Secant(SplineSample a, SplineSample b) => (b.Y - a.Y) / (b.X - a.X);
+        static (string Mode, double Custom) SelectSlope(double slope, SplinePoint endpoint, SplinePoint neighbor)
+        {
+            if (!double.IsFinite(slope) || Math.Abs(slope) < 1e-9) return ("Flat", 0);
+            var linear = (neighbor.Y - endpoint.Y) / (neighbor.X - endpoint.X);
+            if (Math.Abs(linear - slope) <= Math.Abs(slope) * 1e-5) return ("Linear", 0);
+            return ("Custom", slope);
+        }
+        var start = SelectSlope(left, controls[0], controls.Length > 1 ? controls[1] : controls[0]);
+        var end = SelectSlope(right, controls[^1], controls.Length > 1 ? controls[^2] : controls[^1]);
+        progress?.Report(new GenerationProgress("Curve measured", $"{curveName}: X = 0?{max:G6}", points.Count, count,
+            MatchPercent: FormulaPointGenerator.MeasureMatch(value, controls, 0, max)));
         return new()
         {
-            ["LeftSlopeMode"] = leftSlopeMode,
-            ["CustomLeftSlope"] = 0d,
-            ["RightSlopeMode"] = flatRight ? "Flat" : "Custom",
-            ["CustomRightSlope"] = flatRight ? 0d : slope,
+            ["LeftSlopeMode"] = start.Mode, ["CustomLeftSlope"] = start.Custom,
+            ["RightSlopeMode"] = end.Mode, ["CustomRightSlope"] = end.Custom,
             ["Points"] = points,
         };
     }
@@ -848,6 +906,7 @@ public static class CurveBackend
             pts[i]=string.Join('|',p);
         }
         var slopeFactor=domain*range*sensitivity;
+        if (slopeFactor == 0) c["LeftSlopeMode"] = c["RightSlopeMode"] = "Flat";
         foreach(var key in new[]{"CustomLeftSlope","CustomRightSlope"})
             if(c.TryGetValue(key,out var slope)) c[key]=Number(slope,0)*slopeFactor;
     }
@@ -874,7 +933,7 @@ public static class CurveBackend
             var sourceName = Str(source, "name", "profile").Trim();
             if (sourceName.Length == 0) sourceName = "profile";
             var name = sources.GetArrayLength() == 1 ? prefix : $"{prefix} - {sourceName}";
-            profiles.Add(BuildRawAccelProfile(source, name, pointCount, precision));
+            profiles.Add(BuildRawAccelProfile(source, name, pointCount, precision, Str(request, "dimension_target", "Auto")));
         }
         var outputDpi = Num(request, "output_dpi", 1000);
         if (outputDpiEnabled && (!double.IsFinite(outputDpi) || outputDpi < 1 || outputDpi > int.MaxValue || outputDpi != Math.Truncate(outputDpi)))
@@ -929,7 +988,7 @@ public static class CurveBackend
             separate_curve_count = profiles.Count(p => p.ContainsKey("YCurve")) };
     }
 
-    private static Dictionary<string, object?> BuildRawAccelProfile(JsonElement source, string name, int pointCount, int precision)
+    private static Dictionary<string, object?> BuildRawAccelProfile(JsonElement source, string name, int pointCount, int precision, string dimensionTarget)
     {
         var paramsX = FindAccelParams(source, false);
         if (!paramsX.HasValue) throw new InvalidOperationException("The RawAccel profile has no horizontal acceleration parameters.");
@@ -955,7 +1014,7 @@ public static class CurveBackend
         var profile = NewProfile(name, xCurve, lrRatio, udRatio, lpNorm,
             Num(source, "Degrees of rotation", 0), Num(source, "Degrees of angle snapping", 0),
             Num(speed, "Time in ms after which an input is weighted at half its original value.", 0),
-            Num(speed, "Time in ms after which an output is weighted at half its original value.", 0));
+            Num(speed, "Time in ms after which an output is weighted at half its original value.", 0), dimensionTarget);
         var anisotropic = new[] { domainX, domainY, rangeX, rangeY }.Any(v => Math.Abs(v - 1) > 1e-12);
         if (useVertical || anisotropic || Math.Abs(yxRatio - 1) > 1e-12)
         {
@@ -974,17 +1033,7 @@ public static class CurveBackend
             return new() { ["LeftSlopeMode"] = "Flat", ["CustomLeftSlope"] = 0d, ["RightSlopeMode"] = "Flat", ["CustomRightSlope"] = 0d,
                 ["Points"] = new List<string> { "0|1|0.5", "200|1|0.5" } };
         var maxInput = EstimateMaxInput(state.mode, state.curve_type, state.cap_mode, state.args, precision);
-        var evaluator = BuildEvaluator(state.mode, state.curve_type, state.cap_mode, state.args);
-        var points = FormulaPointGenerator.Generate(evaluator, maxInput, Math.Clamp(pointCount, 2, 4096),
-            Math.Max(Math.Pow(10, -precision), 1e-5), SplineEdges(state.mode, state.curve_type, state.cap_mode, state.args, maxInput, precision));
-        var delta = Math.Max(1e-5, maxInput * 1e-5);
-        var slope = (evaluator(maxInput + delta) - evaluator(maxInput)) / delta;
-        return new()
-        {
-            ["LeftSlopeMode"] = state.mode is "power" or "lut" ? "Flat" : "Linear",
-            ["CustomLeftSlope"] = 0d, ["RightSlopeMode"] = "Custom",
-            ["CustomRightSlope"] = double.IsFinite(slope) ? slope : 0d, ["Points"] = points,
-        };
+        return MakeCurve(state.mode, state.curve_type, state.cap_mode, state.args, maxInput, pointCount, precision);
     }
 
     private static double EstimateMaxInput(string mode, string type, string cap, Dictionary<string, object?> args, int precision = 6)

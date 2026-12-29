@@ -3,6 +3,9 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Input;
+using Line = Microsoft.UI.Xaml.Shapes.Line;
+using Polyline = Microsoft.UI.Xaml.Shapes.Polyline;
 using System.Globalization;
 using System.Diagnostics;
 using System.Collections.ObjectModel;
@@ -21,7 +24,7 @@ namespace RA2CC4.WinUI;
 
 public sealed partial class MainWindow : Window
 {
-    private const string InstalledRelease = "26.12";
+    private const string InstalledRelease = "27.01";
     private const string BuiltInCompatibleVersion = "4.8.298";
     private const string ReleaseCatalogUrl = "https://raw.githubusercontent.com/Swervo1337/RA2CC4/refs/heads/ra2cc4/Latest";
     private const string ReleaseDownloadsUrl = "https://github.com/Swervo1337/RA2CC4/releases/latest";
@@ -35,6 +38,9 @@ public sealed partial class MainWindow : Window
     private bool _generationInProgress;
     private ContentDialog? _generationDialog;
     private readonly DispatcherTimer _draftSaveTimer = new() { Interval = TimeSpan.FromMilliseconds(450) };
+    private readonly TaskCompletionSource<bool> _desmosReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private TaskCompletionSource<List<(double X, double Y)>>? _formulaEvaluation;
+    private int _formulaRequestId;
 
     public sealed class LookupPointEditorModel
     {
@@ -76,6 +82,9 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        FormulaCalculator.WebMessageReceived += FormulaCalculatorMessageReceived;
+        FormulaCalculator.CoreWebView2Initialized += (_, _) => InitializeFormulaCalculator();
+        _ = EnsureFormulaWebViewAsync();
         RawAccelPathBox.TextChanged += RawAccelPathChanged;
         foreach (var box in new[]
         {
@@ -124,6 +133,155 @@ public sealed partial class MainWindow : Window
         _ = InitializeAsync();
     }
 
+    private async Task EnsureFormulaWebViewAsync()
+    {
+        try
+        {
+            await FormulaCalculator.EnsureCoreWebView2Async();
+        }
+        catch (Exception ex)
+        {
+            FormulaStatusText.Text = $"Desmos could not start: {ex.Message}";
+            _desmosReady.TrySetException(ex);
+        }
+    }
+
+    private void InitializeFormulaCalculator()
+    {
+        const string html = """
+<!doctype html><html><head><meta charset="utf-8">
+<script src="https://www.desmos.com/api/v1.9/calculator.js?apiKey=dcb31709b452b1cf9dc26972add0fda6"></script>
+</head><body style="margin:0"><div id="calculator" style="width:100%;height:500px"></div><script>
+(() => {
+  const send = value => window.chrome.webview.postMessage(JSON.stringify(value));
+  if (!window.Desmos) { send({ type: 'ready', error: 'Desmos API failed to load. Check the internet connection and try again.' }); return; }
+  const calculator = Desmos.GraphingCalculator(document.getElementById('calculator'), {
+    expressions: true, settingsMenu: true, graphpaper: true, autosize: true,
+    invertedColors: true
+  });
+  send({ type: 'ready' });
+  window.chrome.webview.addEventListener('message', event => {
+    const request = event.data;
+    if (!request || request.type !== 'evaluate') return;
+    const id = Number(request.id);
+    const normalize = text => text.replace(/\\left|\\right|\s|[{}]/g, '');
+    const target = normalize(request.name);
+    const equations = calculator.getExpressions().flatMap((item, index) => {
+      if (item.type !== 'expression' || !item.latex) return [];
+      const eq = item.latex.indexOf('=');
+      if (eq < 1) return [];
+      const lhs = normalize(item.latex.slice(0, eq));
+      const rhs = item.latex.slice(eq + 1).trim();
+      if (!rhs || !lhs || lhs === 'x' || /[<>]/.test(lhs)) return [];
+      const fn = lhs.match(/^([a-zA-Z](?:_[a-zA-Z0-9]+)?)\(([a-zA-Z](?:_[a-zA-Z0-9]+)?)\)$/);
+      const hasX = rhs.replace(/\\[a-zA-Z]+|_\{[^}]*\}/g, '').includes('x');
+      const priority = lhs === 'y' ? 0 : fn || hasX ? 1 : 2;
+      return [{ lhs, rhs, fn, priority, row: String(index + 1), id: item.id }];
+    });
+    const matches = item => item.row === target || item.lhs === target || item.fn?.[1] === target;
+    const choices = equations.filter(item => item.row !== request.exclude);
+    const selected = target ? equations.find(matches) :
+      choices.sort((a,b) => a.priority - b.priority)[0];
+    if (!selected || (!target && selected.priority === 2 && choices.length > 1)) {
+      send({ type: 'result', id, error: 'Enter an equation such as y = 1 + 0.02x. Choose its left side or row number if needed.' });
+      return;
+    }
+    const temporaryId = 'sample' + Date.now() + id;
+    const functionName = selected.fn ? selected.fn[1].replace(/_(.+)/, '_{$1}') : 'q_{' + temporaryId + '}';
+    const definitionId = selected.fn ? selected.id : temporaryId;
+    const xs = Array.from({ length: 3001 }, (_, i) =>
+      i <= 1000 ? (i / 1000) ** 4 : (1 + 9 * (i - 1000) / 2000) ** 2);
+    const batchSize = 128;
+    const ys = new Array(xs.length);
+    const helpers = [];
+    let remaining = Math.ceil(xs.length / batchSize);
+    let complete = false;
+    const finish = result => {
+      if (complete) return;
+      complete = true;
+      window.clearTimeout(timeout);
+      for (const helper of helpers) helper.unobserve('listValue');
+      if (!selected.fn) calculator.removeExpression({ id: temporaryId });
+      send({ type: 'result', id, row: selected.row, ...result });
+    };
+    const timeout = window.setTimeout(() => finish({
+      error: 'Desmos did not return all samples for ' + selected.lhs + '. Check that it returns a number for each input.'
+    }), 15000);
+    try {
+      if (!selected.fn) calculator.setExpression({
+        id: temporaryId, hidden: true, latex: functionName + '(x)=' + selected.rhs
+      });
+      for (let start = 0; start < xs.length && !complete; start += batchSize) {
+        const batch = xs.slice(start, start + batchSize);
+        const inputs = batch.map(x => x.toFixed(12).replace(/\.?0+$/, '')).join(',');
+        const helper = calculator.HelperExpression({
+          latex: functionName + '\\left(\\left[' + inputs + '\\right]\\right)'
+        });
+        helpers.push(helper);
+        let received = false;
+        const readValues = () => {
+          if (received || complete) return;
+          const analysis = calculator.expressionAnalysis?.[definitionId];
+          if (analysis?.isError) {
+            finish({ error: analysis.errorMessage || 'Desmos could not evaluate this formula.' });
+            return;
+          }
+          const values = helper.listValue;
+          if (!Array.isArray(values) || values.length !== batch.length) return;
+          received = true;
+          values.forEach((value, i) => {
+            ys[start + i] = value == null ? NaN : typeof value === 'number' ? value : Number(value.value);
+          });
+          if (--remaining !== 0) return;
+          let count = 0;
+          while (count < ys.length && Number.isFinite(ys[count])) count++;
+          if (count < 32) {
+            finish({ error: 'The formula needs at least 32 finite samples starting at x = 0.' });
+            return;
+          }
+          finish({ xs: xs.slice(0, count), ys: ys.slice(0, count) });
+        };
+        helper.observe('listValue', readValues);
+        readValues();
+      }
+    } catch (error) {
+      finish({ error: error.message || 'Desmos could not sample this function.' });
+    }
+  });
+})();
+</script></body></html>
+""";
+        FormulaCalculator.NavigateToString(html);
+    }
+
+    private void FormulaCalculatorMessageReceived(Microsoft.UI.Xaml.Controls.WebView2 sender, Microsoft.Web.WebView2.Core.CoreWebView2WebMessageReceivedEventArgs args)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(args.TryGetWebMessageAsString());
+            var root = doc.RootElement;
+            var type = root.GetProperty("type").GetString();
+            if (type == "ready")
+            {
+                if (root.TryGetProperty("error", out var readyError)) _desmosReady.TrySetException(new InvalidOperationException(readyError.GetString()));
+                else { _desmosReady.TrySetResult(true); FormulaStatusText.Text = "Desmos evaluator ready"; }
+                return;
+            }
+            if (type != "result" || _formulaEvaluation is null || root.GetProperty("id").GetInt32() != _formulaRequestId) return;
+            if (root.TryGetProperty("error", out var error))
+            {
+                _formulaEvaluation.TrySetException(new InvalidOperationException(error.GetString() ?? "Desmos could not evaluate the formula."));
+                return;
+            }
+            _selectedFormulaRow = root.GetProperty("row").GetString();
+            var xs = root.GetProperty("xs").EnumerateArray().Select(v => v.GetDouble()).ToArray();
+            var ys = root.GetProperty("ys").EnumerateArray().Select(v => v.GetDouble()).ToArray();
+            if (xs.Length != ys.Length || xs.Length < 32 || xs[0] != 0 || xs.Zip(xs.Skip(1)).Any(p => !double.IsFinite(p.First) || !double.IsFinite(p.Second) || p.Second <= p.First) || ys.Any(y => !double.IsFinite(y))) throw new InvalidOperationException("Desmos returned an invalid sample range.");
+            _formulaEvaluation.TrySetResult(xs.Zip(ys, (x, y) => (x, y)).ToList());
+        }
+        catch (Exception ex) { _formulaEvaluation?.TrySetException(ex); }
+    }
+
     private static string? ExtractWindowIcon()
     {
         try
@@ -145,6 +303,7 @@ public sealed partial class MainWindow : Window
         var tag = (args.SelectedItem as NavigationViewItem)?.Tag?.ToString();
         HomePage.Visibility = tag == "home" ? Visibility.Visible : Visibility.Collapsed;
         GeneratePage.Visibility = tag == "generate" ? Visibility.Visible : Visibility.Collapsed;
+        FormulaPage.Visibility = tag == "formula" ? Visibility.Visible : Visibility.Collapsed;
         ImportPage.Visibility = tag == "import" ? Visibility.Visible : Visibility.Collapsed;
         AdvancedPage.Visibility = tag == "settings" ? Visibility.Visible : Visibility.Collapsed;
         AboutPage.Visibility = tag == "about" ? Visibility.Visible : Visibility.Collapsed;
@@ -312,6 +471,7 @@ public sealed partial class MainWindow : Window
             UpDownRatioBox.Value = config.TryGetProperty("up_down_ratio", out var udValue) ? udValue.GetDouble() : 1;
             RotationBox.Value = config.TryGetProperty("rotation", out var rotationValue) ? rotationValue.GetDouble() : 0;
             AngleSnapBox.Value = config.TryGetProperty("angle_snap", out var snapValue) ? snapValue.GetDouble() : 0;
+            SetTag(DimensionTargetBox, config.TryGetProperty("dimension_target", out var targetMode) ? targetMode.GetString() ?? "Auto" : "Auto");
             LpNormBox.Value = config.TryGetProperty("lp_norm", out var lpNormValue) ? lpNormValue.GetDouble() : 2;
             var outputDpiEnabled = config.TryGetProperty("output_dpi_enabled", out var outputDpiSetting) && outputDpiSetting.GetBoolean();
             var customCurveRunning = IsCustomCurveRunning();
@@ -449,8 +609,25 @@ public sealed partial class MainWindow : Window
 
     private static Version ParseReleaseVersion(string release) => Version.TryParse(release, out var version) ? version : new Version(0, 0);
 
+    private void UpdateDimensionHint()
+    {
+        var lr = LeftRightRatioBox.Value;
+        var ud = UpDownRatioBox.Value;
+        var norm = LpNormBox.Value;
+        var mode = SelectedTag(DimensionTargetBox);
+        var target = CurveBackend.ResolveDimensionTarget(mode, lr, ud, norm);
+        var mixed = (lr != 1 || ud != 1) && norm != 2;
+        DimensionHint.Text = (mode == "Auto" ? $"Auto selects {target}. " : "") +
+            (mixed ? "Raw Accel applies Lp norm and directional ratios at different stages. One dimension target can only approximate both. " : "") +
+            "Choose Velocity for Lp norm or Sensitivity for L/R and U/D output ratios.";
+    }
+
     private void AttachAutoSaveHandlers()
     {
+        DimensionTargetBox.SelectionChanged += (_, _) => { UpdateDimensionHint(); ScheduleDraftSave(); };
+        foreach (var input in new[] { LeftRightRatioBox, UpDownRatioBox, LpNormBox })
+            input.ValueChanged += (_, _) => UpdateDimensionHint();
+        UpdateDimensionHint();
         foreach (var combo in new[] { ModeBox, CurveTypeBox, CapModeBox, VerticalModeBox, VerticalCurveTypeBox,
                      VerticalCapModeBox, SettingsPointCountBox, SettingsPrecisionBox })
             combo.SelectionChanged += (_, _) => ScheduleDraftSave();
@@ -499,6 +676,7 @@ public sealed partial class MainWindow : Window
                 ["up_down_ratio"] = ReadNumberBoxValue(UpDownRatioBox, "U/D output ratio"),
                 ["rotation"] = ReadNumberBoxValue(RotationBox, "Rotation"),
                 ["angle_snap"] = ReadNumberBoxValue(AngleSnapBox, "Angle snap"),
+                ["dimension_target"] = SelectedTag(DimensionTargetBox),
                 ["lp_norm"] = ReadNumberBoxValue(LpNormBox, "Lp Norm"),
                 ["output_dpi_enabled"] = OutputDpiEnabledCheck.IsChecked == true,
                 ["output_dpi"] = ReadNumberBoxValue(OutputDpiBox, "Output DPI"),
@@ -1065,6 +1243,50 @@ public sealed partial class MainWindow : Window
 
     private async void GenerateClicked(object sender, RoutedEventArgs e) => await GenerateProfileAsync();
 
+    private void SplitTargetsClicked(object sender, RoutedEventArgs e)
+    {
+        var split = SplitTargets.IsChecked == true;
+        TargetX.Header = split ? "X curve" : "Curve (optional)";
+        TargetY.Visibility = split ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private string? _selectedFormulaRow;
+
+    private async Task<double[][]> EvaluateTargetAsync(string name, string? exclude = null)
+    {
+        FormulaStatusText.Text = "Evaluating curve with Desmos...";
+        _formulaEvaluation = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        FormulaCalculator.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(
+            new { type = "evaluate", id = ++_formulaRequestId, name, exclude }));
+        var samples = await _formulaEvaluation.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        return samples.Select(p => new[] { p.X, p.Y }).ToArray();
+    }
+
+    private async void GenerateFormulaClicked(object sender, RoutedEventArgs e)
+    {
+        var button = (Button)sender;
+        button.IsEnabled = false;
+        try
+        {
+            var x = TargetX.Text;
+            var y = SplitTargets.IsChecked == true ? TargetY.Text : null;
+            await _desmosReady.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            var horizontal = await EvaluateTargetAsync(x);
+            var vertical = y is null ? null : await EvaluateTargetAsync(y, _selectedFormulaRow);
+            var formulaRequest = new Dictionary<string, object?>
+            {
+                ["mode"] = "lut", ["curve_type"] = "legacy", ["cap_mode"] = "out",
+                ["target_samples"] = horizontal, ["separate_vertical_curve"] = vertical != null,
+                ["vertical"] = new { target_samples = vertical }
+            };
+            FormulaStatusText.Text = "Fitting profile...";
+            await GenerateProfileAsync(formulaRequest);
+            FormulaStatusText.Text = "Ready";
+        }
+        catch (Exception ex) { FormulaStatusText.Text = ex.Message; }
+        finally { _formulaEvaluation = null; button.IsEnabled = true; }
+    }
+
     private void HideGenerationDetailsClicked(ContentDialog sender, ContentDialogButtonClickEventArgs args)
     {
         GenerationMiniPopup.Visibility = _generationInProgress ? Visibility.Visible : Visibility.Collapsed;
@@ -1080,7 +1302,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task GenerateProfileAsync()
+    private async Task GenerateProfileAsync(Dictionary<string, object?>? formulaRequest = null)
     {
         if (_generationInProgress) return;
         string? outputPath = null;
@@ -1117,6 +1339,7 @@ public sealed partial class MainWindow : Window
                 ["up_down_ratio"] = ReadNumberBoxValue(UpDownRatioBox, "U/D output ratio"),
                 ["rotation"] = ReadNumberBoxValue(RotationBox, "Rotation"),
                 ["angle_snap"] = ReadNumberBoxValue(AngleSnapBox, "Angle snap"),
+                ["dimension_target"] = SelectedTag(DimensionTargetBox),
                 ["lp_norm"] = ReadNumberBoxValue(LpNormBox, "Lp Norm"),
                 ["output_dpi_enabled"] = OutputDpiEnabledCheck.IsChecked == true,
                 ["output_dpi"] = ReadNumberBoxValue(OutputDpiBox, "Output DPI"),
@@ -1140,9 +1363,10 @@ public sealed partial class MainWindow : Window
                 ["destination"] = SelectedTag(DestinationBox),
                 ["open_customcurve"] = OpenCustomCurveCheck.IsChecked == true,
             };
+            if (formulaRequest is not null)
+                foreach (var pair in formulaRequest) request[pair.Key] = pair.Value;
             var pointLimit = (int)request["point_count"]!;
             var precision = (int)request["precision"]!;
-            var targetError = Math.Max(Math.Pow(10, -precision), 1e-5);
             var progressRing = new ProgressRing { IsActive = true, Width = 28, Height = 28, VerticalAlignment = VerticalAlignment.Center };
             var stageText = new TextBlock { Text = "Starting generation...", FontSize = 16, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
             var detailText = new TextBlock { Text = "Preparing formula and input range", TextWrapping = TextWrapping.Wrap };
@@ -1196,19 +1420,17 @@ public sealed partial class MainWindow : Window
                         ? $"{points} total generated controls"
                         : $"{points} controls in the current fit · per-curve limit {limit}";
                 }
-                if (update.Error is double error)
+                if (update.MatchPercent is double match)
                 {
-                    accuracyPercent = error <= targetError || error == 0
-                        ? 100
-                        : Math.Clamp(100 * targetError / error, 0, 100);
+                    accuracyPercent = match;
                     hasFitAccuracy = true;
-                    if (update.Stage == "Curve fitted")
+                    if (update.Stage == "Curve measured")
                     {
                         worstCurveAccuracy = Math.Min(worstCurveAccuracy, accuracyPercent);
                         accuracyPercent = worstCurveAccuracy;
                     }
                     accuracyBar.Value = accuracyPercent;
-                    accuracyText.Text = $"Curve match: {accuracyPercent.ToString("0.00", CultureInfo.InvariantCulture)}%";
+                    accuracyText.Text = $"{(update.Stage == "Curve measured" ? "Curve" : "Current span")} match: {accuracyPercent.ToString("0.00", CultureInfo.InvariantCulture)}%";
                     if (accuracyPercent >= 99)
                         accuracyBar.Foreground = new SolidColorBrush(Microsoft.UI.Colors.Green);
                     else

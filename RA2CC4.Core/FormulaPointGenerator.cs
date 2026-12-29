@@ -20,7 +20,7 @@ public static class FormulaPointGenerator
 
     public static List<SplinePoint> GeneratePoints(Func<double, double> formula, double maxSpeed,
         int maxPoints, double tolerance = 1e-3, IEnumerable<double>? edgePoints = null,
-        IProgress<GenerationProgress>? progress = null, string curveName = "Curve")
+        IProgress<GenerationProgress>? progress = null, string curveName = "Curve", bool detectLinearRuns = true)
     {
         ArgumentNullException.ThrowIfNull(formula);
         if (!double.IsFinite(maxSpeed) || maxSpeed < 0) throw new ArgumentOutOfRangeException(nameof(maxSpeed));
@@ -32,7 +32,7 @@ public static class FormulaPointGenerator
         var jumps = new List<Jump>();
         progress?.Report(new GenerationProgress("Sampling formula", $"{curveName}: adaptively checking curvature and breakpoints"));
         Sample(formula, maxSpeed, maxPoints, tolerance, leaves, jumps, progress, curveName);
-        var linearEdges = FindLinearRunEdges(leaves, maxSpeed);
+        var linearEdges = detectLinearRuns ? FindLinearRunEdges(leaves, maxSpeed) : new List<double>();
         var allEdges = edgePoints is null ? linearEdges : edgePoints.Concat(linearEdges);
         var spans = BuildSpans(formula, maxSpeed, leaves, jumps, allEdges);
         progress?.Report(new GenerationProgress("Fitting CC4 spline", $"{curveName}: {leaves.Count} sampled intervals · {spans.Count} spline spans"));
@@ -40,6 +40,22 @@ public static class FormulaPointGenerator
         progress?.Report(new GenerationProgress("Curve fitted", $"{curveName}: {points.Count} controls selected from a limit of {maxPoints}",
             points.Count, maxPoints, Fraction: 0.9));
         return points;
+    }
+
+    internal static double MeasureMatch(Func<double, double> formula, IReadOnlyList<SplinePoint> points,
+        double start, double end, int bins = 2048)
+    {
+        var baked = Cc4Spline.Bake(points, Math.Max(bins * 2, points.Count * 4));
+        double difference = 0, magnitude = 0;
+        for (var i = 0; i < bins; i++)
+        {
+            var x = start + (end - start) * ((i + .5) / bins);
+            var expected = Evaluate(formula, x);
+            var actual = Cc4Spline.InterpolateY(baked, x);
+            difference += Math.Abs(actual - expected);
+            magnitude += Math.Max(Math.Abs(actual), Math.Abs(expected));
+        }
+        return magnitude == 0 ? 100 : 100 * Math.Clamp(1 - difference / magnitude, 0, 1);
     }
 
     private static void Sample(Func<double, double> formula, double maxSpeed, int maxPoints, double tolerance,
@@ -57,6 +73,13 @@ public static class FormulaPointGenerator
             var width = leaf.X1 - leaf.X0;
             var room = leaves.Count + queue.Count + 1 < cap;
             var midX = leaf.X0 + width * 0.5;
+            if (leaf.Error <= tolerance && room && midX > leaf.X0 && midX < leaf.X1)
+            {
+                const double fraction = 0.3819660112501051;
+                var probe = Evaluate(formula, leaf.X0 + width * fraction);
+                var deviation = Math.Abs(probe - (leaf.Y0 + fraction * (leaf.Y1 - leaf.Y0)));
+                if (deviation > tolerance) leaf = leaf with { Error = deviation };
+            }
             if (leaf.Error <= tolerance || midX <= leaf.X0 || midX >= leaf.X1 || !room)
             {
                 if (leaf.Error > tolerance && (midX <= leaf.X0 || midX >= leaf.X1) && IsStep(leaf, tolerance)) jumps.Add(new Jump(leaf.X0, leaf.Y0, leaf.X1, leaf.Y1));
@@ -155,9 +178,9 @@ public static class FormulaPointGenerator
         cuts[maxSpeed] = new Cut(Evaluate(formula, maxSpeed), false, false);
         foreach (var jump in jumps)
         {
-            cuts[jump.X0] = new Cut(jump.Y0, false, true);
+            cuts[jump.X0] = new Cut(jump.Y0, true, true);
             var right = jump.X1 > jump.X0 ? jump.X1 : NextAfter(jump.X0);
-            cuts[right] = new Cut(jump.Y1, true, false);
+            cuts[right] = new Cut(jump.Y1, true, true);
         }
         if (edgePoints is not null)
         {
@@ -251,10 +274,24 @@ public static class FormulaPointGenerator
         var controlWeights = new[] { 0.5, 0.5 };
         var best = Solve(formula, span, x, controlWeights, tolerance);
         progress?.Report(new GenerationProgress("Fitting CC4 spline",
-            $"{context} · {x.Length} controls", x.Length, pointLimit, best.Error));
+            $"{context} · {x.Length} controls", x.Length, pointLimit, best.Error,
+                MatchPercent: MeasureMatch(formula, best.Points, span.X0, span.X1, 64)));
 
         while (best.Error > tolerance && x.Length < maxPoints)
         {
+            if (x.Length == 12)
+            {
+                for (var intervals = 16; intervals < maxPoints && intervals <= 4096; intervals *= 2)
+                {
+                    var grid = new double[intervals + 1];
+                    for (var i = 0; i < intervals; i++)
+                        grid[i] = span.X0 + (span.X1 - span.X0) * i / intervals;
+                    grid[intervals] = span.X1;
+                    if (grid[1] <= span.X0 || grid[^2] >= span.X1) break;
+                    var trial = Solve(formula, span, grid, Enumerable.Repeat(0.5, grid.Length).ToArray(), tolerance);
+                    if (trial.Error <= tolerance) return trial;
+                }
+            }
             var candidates = ResidualCandidates(formula, span, best.Points, tolerance);
             Fit? improved = null;
             double[]? improvedX = null;
@@ -296,7 +333,8 @@ public static class FormulaPointGenerator
             if (x.Length == 3 && span.X0 == 0)
                 (best, controlWeights) = OptimizeInitialControlWeight(formula, span, x, controlWeights, tolerance);
             progress?.Report(new GenerationProgress("Fitting CC4 spline",
-                $"{context} · {x.Length} controls", x.Length, pointLimit, best.Error));
+                $"{context} · {x.Length} controls", x.Length, pointLimit, best.Error,
+                MatchPercent: MeasureMatch(formula, best.Points, span.X0, span.X1, 64)));
         }
 
         return best;
@@ -319,8 +357,8 @@ public static class FormulaPointGenerator
         if (cFit.Error < best.Error) { best = cFit; bestWeights = cWeights; }
         if (dFit.Error < best.Error) { best = dFit; bestWeights = dWeights; }
 
-        var precisionLimit = Math.Sqrt(2.2204460492503131e-16);
-        while (right - left > precisionLimit)
+        var precisionLimit = Math.Clamp(tolerance, 1e-8, 1e-3);
+        while (best.Error > tolerance && right - left > precisionLimit)
         {
             if (cFit.Error <= dFit.Error)
             {
@@ -533,10 +571,19 @@ public static class FormulaPointGenerator
     {
         var worst = 0d;
         var baked = BakeForFit(points);
-        foreach (var x in ValidationXs(span, baked))
+        foreach (var sample in baked)
         {
-            if (x >= span.X0 && x <= span.X1)
-                worst = Math.Max(worst, Math.Abs(Cc4Spline.InterpolateY(baked, x) - Evaluate(formula, x)));
+            if (sample.X >= span.X0 && sample.X <= span.X1)
+                worst = Math.Max(worst, Math.Abs(sample.Y - Evaluate(formula, sample.X)));
+        }
+        foreach (var leaf in span.Leaves)
+        {
+            for (var i = 0; i <= 4; i++)
+            {
+                var x = i == 4 ? leaf.X1 : leaf.X0 + (leaf.X1 - leaf.X0) * (0.25 * i);
+                if (x >= span.X0 && x <= span.X1)
+                    worst = Math.Max(worst, Math.Abs(Cc4Spline.InterpolateY(baked, x) - Evaluate(formula, x)));
+            }
         }
         return worst;
     }

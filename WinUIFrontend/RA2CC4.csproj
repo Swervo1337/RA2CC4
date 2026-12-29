@@ -11,6 +11,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>RA2CC4.WinUI</RootNamespace>
     <AssemblyName>RA2CC4</AssemblyName>
+    <Version>27.1.0</Version>
+    <InformationalVersion>27.01</InformationalVersion>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\icon.ico</ApplicationIcon>
   </PropertyGroup>

@@ -6,4 +6,5 @@ public sealed record GenerationProgress(
     int? Points = null,
     int? PointLimit = null,
     double? Error = null,
-    double? Fraction = null);
+    double? Fraction = null,
+    double? MatchPercent = null);
