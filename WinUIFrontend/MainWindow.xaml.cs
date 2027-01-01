@@ -24,7 +24,7 @@ namespace RA2CC4.WinUI;
 
 public sealed partial class MainWindow : Window
 {
-    private const string InstalledRelease = "27.01";
+    private const string InstalledRelease = "27.01.1";
     private const string BuiltInCompatibleVersion = "4.8.298";
     private const string ReleaseCatalogUrl = "https://raw.githubusercontent.com/Swervo1337/RA2CC4/refs/heads/ra2cc4/Latest";
     private const string ReleaseDownloadsUrl = "https://github.com/Swervo1337/RA2CC4/releases/latest";
@@ -216,9 +216,11 @@ public sealed partial class MainWindow : Window
       });
       for (let start = 0; start < xs.length && !complete; start += batchSize) {
         const batch = xs.slice(start, start + batchSize);
-        const inputs = batch.map(decimal).join(',');
+        const inputs = batch.map(decimal);
+        const call = x => functionName + '\\left(' + x + '\\right)';
+        const list = items => '\\left[' + items.join(',') + '\\right]';
         const helper = calculator.HelperExpression({
-          latex: functionName + '\\left(\\left[' + inputs + '\\right]\\right)'
+          latex: selected.fn ? list(inputs.map(call)) : call(list(inputs))
         });
         helpers.push(helper);
         let received = false;
