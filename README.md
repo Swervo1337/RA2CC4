@@ -5,8 +5,9 @@ Raw Accel describes acceleration with formulas. CustomCurve 4 builds curves from
 [Download the latest release](https://github.com/Swervo1337/RA2CC4/releases/latest)
 
 <p align="center">
-  <img src="https://github.com/user-attachments/assets/e8f376bd-890c-4c65-84e2-dc57072eb492" width="900" alt="RA2CC4 application screenshot">
+  <img src="https://github.com/user-attachments/assets/e7612e22-98dc-4836-aac3-0c6fa2e87965" width="900" alt="RA2CC4 application screenshot">
 </p>
+
 
 ## Why use RA2CC4?
 
